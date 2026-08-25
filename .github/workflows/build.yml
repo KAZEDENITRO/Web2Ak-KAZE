@@ -1,0 +1,210 @@
+name: XOX Universal Flutter APK Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag tempat ZIP berada"
+        required: true
+        type: string
+
+      asset_name:
+        description: "Nama file ZIP"
+        required: true
+        type: string
+
+      build_type:
+        description: "Build mode"
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+
+      build_name:
+        description: "Nama hasil APK"
+        required: true
+        default: xox-build
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Flutter APK Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Download ZIP from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p input
+
+          gh release download "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern "$ASSET_NAME" \
+            --dir input
+
+          test -s "input/$ASSET_NAME"
+
+          echo "Downloaded:"
+          ls -lh input/
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p workspace
+
+          python3 <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          archive = next(Path("input").glob("*.zip"))
+          destination = Path("workspace").resolve()
+
+          with zipfile.ZipFile(archive) as z:
+              for member in z.infolist():
+                  target = (destination / member.filename).resolve()
+
+                  if not (
+                      str(target).startswith(str(destination) + "/")
+                      or target == destination
+                  ):
+                      raise RuntimeError(
+                          f"Unsafe ZIP path: {member.filename}"
+                      )
+
+              z.extractall(destination)
+
+          print("ZIP extracted.")
+          PY
+
+      - name: Detect Flutter project
+        shell: bash
+        run: |
+          set -e
+
+          PUBSPEC=$(find workspace \
+            -type f \
+            -name pubspec.yaml \
+            -not -path "*/.dart_tool/*" \
+            | head -n 1)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+
+          if [ ! -d "$PROJECT_DIR/android" ]; then
+            echo "::error::Folder android tidak ditemukan."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Flutter project:"
+          echo "$PROJECT_DIR"
+
+      - name: Flutter version
+        run: |
+          flutter --version
+          dart --version
+          java -version
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          flutter clean
+          flutter pub get
+
+      - name: Analyze project
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set +e
+
+          flutter analyze
+
+          if [ "$?" != "0" ]; then
+            echo "::warning::flutter analyze menemukan warning/error."
+            echo "Build tetap dicoba."
+          fi
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -e
+
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            flutter build apk --debug
+          else
+            flutter build apk --release
+          fi
+
+      - name: Collect APK
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p output
+
+          APK=$(find "$PROJECT_DIR/build/app/outputs/flutter-apk" \
+            -type f \
+            -name "*.apk" \
+            | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK tidak ditemukan."
+            exit 1
+          fi
+
+          cp "$APK" "output/${BUILD_NAME}.apk"
+
+          ls -lh output/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xox-apk-${{ inputs.build_name }}
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build summary
+        if: success()
+        run: |
+          echo "## X.O.X BUILD SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build: ${{ inputs.build_name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Mode: ${{ inputs.build_type }}" >> "$GITHUB_STEP_SUMMARY"
